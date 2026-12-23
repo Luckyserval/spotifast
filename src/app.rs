@@ -681,6 +681,14 @@ pub struct App {
     pub show_pages: HashMap<String, ShowPage>,
     /// Radio pages by the seed's URI.
     pub radio_pages: HashMap<String, RadioPage>,
+    /// Playlists play mixed with recommended songs (`enrich`).
+    enrich_on: bool,
+    enriched: Option<enrich::Enriched>,
+    enrich_wait: Option<enrich::Wait>,
+    enrich_serial: u64,
+    /// The playlist last asked about, so one without recommendations is not
+    /// asked about on every frame.
+    enrich_asked: Option<String>,
     /// Songs the account hid in Spotify's playlists, by playlist URI, as
     /// Spotify's apps hide them with "Hide in this playlist" (#779).
     pub hidden_songs: HashMap<String, HashSet<String>>,
@@ -1194,7 +1202,7 @@ fn tray_config() -> fastframe_tray::Config {
     use fastframe_tray::MenuItem;
     fastframe_tray::Config {
         id: "spotifast",
-        title: "Spotifast".into(),
+        title: crate::updates::NAME.into(),
         icon: util::app_icon_rgba,
         template_icon: Some(util::tray_template_rgba),
         themed_icon: true,
@@ -1479,6 +1487,11 @@ impl App {
             artist_top_tracks_generation: 0,
             show_pages: HashMap::new(),
             radio_pages: HashMap::new(),
+            enrich_on: session.enrich_on,
+            enriched: None,
+            enrich_wait: None,
+            enrich_serial: 0,
+            enrich_asked: None,
             hidden_songs: HashMap::new(),
             hidden_songs_revision: 0,
             hidden_songs_generation: 0,
@@ -3327,6 +3340,11 @@ impl App {
                     generation,
                     result,
                 } => self.receive_radio(&seed, generation, result),
+                Event::Enriched {
+                    playlist_uri,
+                    serial,
+                    result,
+                } => self.receive_enriched(playlist_uri, serial, result),
                 Event::Prerelease {
                     uri,
                     generation,
@@ -11181,6 +11199,12 @@ impl App {
         if self.soloist_waiting() && !self.soloist_recovering() {
             return;
         }
+        if let Some(request) = self.enrich_play(request) {
+            self.begin_play(request, shuffle_first);
+        }
+    }
+
+    fn begin_play(&mut self, request: PlayRequest, shuffle_first: bool) {
         // Whatever starts now outranks a play-search still in flight.
         self.supersede_play_search();
         // A play from a row names its row again after this.
@@ -11227,6 +11251,7 @@ impl App {
     /// undo it when it answers.
     fn supersede_play_search(&mut self) {
         self.play_search_serial = self.play_search_serial.wrapping_add(1);
+        self.enrich_wait = None;
     }
 
     /// Replays a play that waited for the engine or the session. It keeps
@@ -12062,6 +12087,9 @@ impl App {
         self.shuffle_wanted = shuffle;
         self.shuffle_set_at = Some(Instant::now());
         self.session_dirty = true;
+        if !shuffle {
+            self.leave_enrich();
+        }
         if let Some(assumed) = &mut self.assumed_context {
             assumed.shuffle = Some(shuffle);
         }
@@ -13453,6 +13481,14 @@ impl App {
                 RowContext::View {
                     uris, context_uri, ..
                 } => {
+                    // Enriched, a sorted or filtered playlist plays whole,
+                    // from the clicked song.
+                    if self.enrich_on && context_uri.starts_with("spotify:playlist:") {
+                        let mut request = PlayRequest::context(context_uri);
+                        request.offset_uri = (!uri.is_empty()).then_some(uri);
+                        self.play_request(request, false);
+                        return;
+                    }
                     // The header's Play names no song. With shuffle on it
                     // starts at a random row, as a whole context does in
                     // `shuffle_start`; a clicked row still plays first.
@@ -13582,6 +13618,7 @@ impl App {
                 self.set_shuffle(!shuffle);
             }
             Action::SetShuffle(shuffle) => self.set_shuffle(shuffle),
+            Action::ToggleEnrich => self.toggle_enrich(),
             Action::CycleRepeat => {
                 let mode = self.now_playing().map(|now| now.repeat).unwrap_or_default();
                 self.set_repeat(mode.next());
@@ -15279,6 +15316,7 @@ impl App {
         #[cfg(target_os = "macos")]
         self.handle_notch_commands();
         self.tick(ctx);
+        self.sync_enrich();
         self.note_listening();
         // MilkDrop runs in a child process and can outlive the main window.
         // Poll it before applying actions because its keys produce actions.
@@ -15326,6 +15364,7 @@ impl App {
             self.winamp.geometry.remember(ctx);
         } else if self.lyrics_fullscreen.is_none() && self.lyrics_fullscreen_restoring.is_none() {
             self.window_geometry.remember(ctx);
+            crate::window::follow_maximized(&mut self.window_geometry, ctx);
         }
     }
 
@@ -15732,9 +15771,11 @@ impl App {
     /// Keeps the current track in the window and taskbar title (#94).
     fn sync_window_title(&mut self, ctx: &egui::Context) {
         let title = match self.now_playing().filter(|now| now.playing) {
-            Some(now) if now.subtitle.is_empty() => format!("{} - Spotifast", now.title),
+            Some(now) if now.subtitle.is_empty() => {
+                format!("{} - {}", now.title, crate::updates::NAME)
+            }
             Some(now) => format!("{} - {}", now.subtitle, now.title),
-            None => "Spotifast".to_string(),
+            None => crate::updates::NAME.to_string(),
         };
         if title != self.window_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -15950,6 +15991,7 @@ impl App {
                     .map(|queue| queue.queue.iter().take(30).cloned().collect())
                     .unwrap_or_default(),
                 shuffle_on: self.shuffle_wanted,
+                enrich_on: self.enrich_on,
                 repeat: self.local_repeat().api_name().into(),
                 sorts: self
                     .table_sorts
@@ -16652,6 +16694,7 @@ fn cover_error(locale: Locale, error: &crate::api::client::ApiError) -> String {
     }
 }
 
+pub(crate) mod enrich;
 mod radio;
 
 /// A list read before the playback session is up may come from a personal
@@ -28590,6 +28633,143 @@ mod tests {
             );
             app.backend.shutdown();
         }
+    }
+
+    fn enriching_app(playlist: &str) -> App {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        app.shuffle_wanted = true;
+        app.enrich_on = true;
+        app.apply(
+            Action::PlayContext {
+                uri: playlist.into(),
+                offset_uri: Some("spotify:track:own1".into()),
+                offset_index: None,
+            },
+            &egui::Context::default(),
+        );
+        app
+    }
+
+    /// With Enrich on, a playlist waits for its radio, then plays from the
+    /// chosen song with the radio's songs mixed in; a newer play wins.
+    #[test]
+    fn a_playlist_plays_enriched_while_the_mode_is_on() {
+        let ctx = egui::Context::default();
+        let playlist = "spotify:playlist:pl9";
+        let own: Vec<String> = (0..3).map(|n| format!("spotify:track:own{n}")).collect();
+        for superseded in [false, true] {
+            let mut app = enriching_app(playlist);
+            assert!(app.play_pending(playlist));
+            assert!(app.queued_play.is_none());
+            let serial = app.enrich_serial;
+            if superseded {
+                app.apply(
+                    Action::PlayUris {
+                        uris: vec!["spotify:track:other".into()],
+                        index: 0,
+                    },
+                    &ctx,
+                );
+            }
+            let found = vec![radio_song("own1", "Björk"), radio_song("new", "Arca")];
+            app.receive_enriched(playlist.into(), serial, Ok((own.clone(), found)));
+            let played = app.queued_play.as_ref().expect("a play request");
+            if superseded {
+                assert_eq!(played.uris, ["spotify:track:other"]);
+            } else {
+                let mut expected = own.clone();
+                expected.push("spotify:track:new".into());
+                assert_eq!(played.uris, expected);
+                assert_eq!(played.offset_position, Some(1), "the chosen song first");
+                assert!(app.is_recommendation("spotify:track:new"));
+                assert!(!app.is_recommendation("spotify:track:own1"));
+                assert_eq!(app.playing_context_uri().as_deref(), Some(playlist));
+            }
+            app.backend.shutdown();
+        }
+    }
+
+    /// Without recommendations, or once the mode is off, the playlist
+    /// itself plays rather than nothing.
+    #[test]
+    fn a_playlist_without_recommendations_still_plays() {
+        let playlist = "spotify:playlist:pl9";
+        for turned_off in [false, true] {
+            let mut app = enriching_app(playlist);
+            if turned_off {
+                app.set_shuffle(false);
+                assert!(!app.enriching(), "Enrich ends with Shuffle");
+            } else {
+                let serial = app.enrich_serial;
+                app.receive_enriched(playlist.into(), serial, Err("offline".into()));
+            }
+            let played = app.queued_play.as_ref().expect("a play request");
+            assert_eq!(played.context_uri.as_deref(), Some(playlist));
+            assert_eq!(played.offset_uri.as_deref(), Some("spotify:track:own1"));
+            app.backend.shutdown();
+        }
+    }
+
+    /// Turning the mode on enriches what plays, and off again leaves the
+    /// playlist's own songs; the current song goes on from where it is.
+    #[test]
+    fn enrich_follows_the_playlist_that_is_playing() {
+        use crate::player::{LocalState, LocalTrack, Playback};
+        let ctx = egui::Context::default();
+        let playlist = "spotify:playlist:pl9";
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        app.local = LocalState {
+            connected: true,
+            playback: Playback::Playing,
+            track: Some(LocalTrack {
+                uri: "spotify:track:own1".into(),
+                duration_ms: 200_000,
+                ..LocalTrack::default()
+            }),
+            position_ms: 60_000,
+            ..LocalState::default()
+        };
+        app.assumed_context = Some(AssumedContext {
+            uri: playlist.into(),
+            shuffle: None,
+            at: Instant::now(),
+        });
+        app.sync_enrich();
+        assert!(app.enrich_wait.is_none(), "nothing happens while it is off");
+
+        app.apply(Action::ToggleEnrich, &ctx);
+        assert!(app.enriching() && app.shuffle_wanted);
+        app.sync_enrich();
+        let serial = app.enrich_serial;
+        assert!(app.enrich_wait.is_some());
+        let own: Vec<String> = (0..3).map(|n| format!("spotify:track:own{n}")).collect();
+        app.receive_enriched(
+            playlist.into(),
+            serial,
+            Ok((own, vec![radio_song("new", "Arca")])),
+        );
+        let intent = app.intent_track.as_ref().expect("the current song");
+        assert_eq!(intent.uri, "spotify:track:own1");
+        assert!(intent.position_ms >= 60_000);
+        assert!(app.is_recommendation("spotify:track:new"));
+
+        app.intent_track = None;
+        app.clear_play_pending();
+        app.sync_enrich();
+        assert_eq!(
+            app.enrich_serial, serial,
+            "an enriched playlist is left alone"
+        );
+
+        app.apply(Action::ToggleEnrich, &ctx);
+        app.sync_enrich();
+        let intent = app.intent_track.as_ref().expect("the current song");
+        assert_eq!(intent.uri, "spotify:track:own1");
+        assert!(!app.is_recommendation("spotify:track:new"));
+        assert!(app.shuffle_wanted, "Shuffle stays on");
+        app.backend.shutdown();
     }
 
     const RADIO_SEED_ID: &str = "3JA9Jsuxr4xgHXEawAdCp4";

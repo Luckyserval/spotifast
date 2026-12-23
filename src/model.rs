@@ -1211,6 +1211,8 @@ pub enum Action {
     VolumeBy(i8),
     ToggleMute,
     ToggleShuffle,
+    /// Play playlists mixed with recommended songs, or stop doing so.
+    ToggleEnrich,
     CycleRepeat,
     SetShuffle(bool),
     SetRepeat(crate::player::RepeatMode),

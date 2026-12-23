@@ -725,6 +725,48 @@ fn transport_id(ui: &mut egui::Ui, name: &'static str) -> egui::Id {
     ui.scope_id().with(("transport", name))
 }
 
+/// The Enrich button, left of Shuffle: outside the centred transport, which
+/// stays where it was. Left out where the bar has no room for it.
+fn enrich_button(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    region: Rect,
+    shuffle_left: f32,
+    cy: f32,
+    hidden: bool,
+    dim: Color32,
+) {
+    let width = TRANSPORT_WIDTHS[0];
+    let right = shuffle_left - TRANSPORT_GAP;
+    if right - width < region.left() {
+        return;
+    }
+    let palette = app.palette;
+    let on = app.enriching();
+    let label = crate::app::enrich::text(app.locale, "Enrich", "Enriquecer");
+    let button = theme::icon_button_in_cell(
+        ui,
+        ui.scope_id().with(("transport", "enrich")),
+        Rect::from_center_size(pos2(right - width / 2.0, cy), vec2(width, 36.0)),
+        Icon::Sparkles,
+        17.0,
+        if on { palette.accent } else { dim },
+        if on {
+            palette.accent_hover
+        } else {
+            palette.text
+        },
+        hidden,
+        crate::app::enrich::tooltip(app.locale, on),
+    );
+    button.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, label)
+    });
+    if button.clicked() {
+        app.actions.push(Action::ToggleEnrich);
+    }
+}
+
 fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region: Rect) {
     let palette = app.palette;
     // Everything here is placed with explicit rects: egui's implicit rows
@@ -792,6 +834,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
     if shuffle_button.clicked() {
         app.actions.push(Action::ToggleShuffle);
     }
+    enrich_button(app, ui, region, shuffle_button.rect.left(), cy, hidden, dim);
 
     let id = transport_id(ui, "previous");
     if theme::icon_button_in_cell(

@@ -1,0 +1,172 @@
+# Mantiene el fork al día: cada día busca una versión nueva del Spotifast
+# original, la une con las mejoras de esta rama, la prueba, la compila para
+# Windows, la firma y la publica. La app instalada se actualiza desde aquí.
+# Al ejecutarlo a mano publica también los cambios propios de la rama.
+name: Actualizar y publicar
+
+on:
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: publicar
+
+env:
+  CARGO_TERM_COLOR: always
+  CMAKE_GENERATOR: Ninja
+
+jobs:
+  preparar:
+    if: github.ref == 'refs/heads/mis-mejoras'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      publicar: ${{ steps.preparar.outputs.publicar }}
+      version: ${{ steps.preparar.outputs.version }}
+      original: ${{ steps.preparar.outputs.original }}
+      sha: ${{ steps.preparar.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - id: preparar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "$GITHUB_REPOSITORY_OWNER"
+          git config user.email "$GITHUB_REPOSITORY_OWNER_ID+$GITHUB_REPOSITORY_OWNER@users.noreply.github.com"
+          original=$(gh api repos/crmne/spotifast/releases/latest --jq .tag_name)
+          [[ $original =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || { echo "Versión inesperada: $original"; exit 1; }
+          actual=$(tr -d '[:space:]' < .github/version-original)
+          if [ "$original" != "$actual" ]; then
+            if [ "$(printf '%s\n' "$actual" "$original" | sort -V | tail -n1)" = "$original" ]; then
+              bash .github/scripts/unir-original.sh "$original"
+            else
+              original=$actual
+            fi
+          fi
+          # v0.18.0 se publica como v0.18.101, v0.18.102…; v0.18.1 como
+          # v0.18.201…: siempre en orden y sin coincidir con el original.
+          [[ $original =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]
+          serie="v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}."
+          inicio=$(( (10#${BASH_REMATCH[3]} + 1) * 100 ))
+          ultima=$inicio
+          while read -r tag; do
+            [[ $tag == "$serie"* ]] || continue
+            parche=${tag#"$serie"}
+            [[ $parche =~ ^[0-9]+$ ]] || continue
+            if (( parche > ultima && parche < inicio + 100 )); then ultima=$parche; fi
+          done < <(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --exclude-drafts --json tagName --jq '.[].tagName')
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && (( ultima > inicio )); then
+            echo "Ya está publicada la versión con $original."
+            exit 0
+          fi
+          (( ultima + 1 < inicio + 100 )) || { echo "Demasiadas revisiones de $original"; exit 1; }
+          version="${serie#v}$(( ultima + 1 ))"
+          # La unión espera en una rama aparte hasta que pase las pruebas.
+          git push --quiet --force origin HEAD:refs/heads/candidata
+          {
+            echo "publicar=true"
+            echo "version=$version"
+            echo "original=$original"
+            echo "sha=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+          echo "Se publicará $version a partir de $original" >> "$GITHUB_STEP_SUMMARY"
+
+  windows:
+    name: ${{ matrix.tarea }}
+    needs: preparar
+    if: needs.preparar.outputs.publicar == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 180
+    strategy:
+      matrix:
+        tarea: [probar, compilar]
+    env:
+      VERSION: ${{ needs.preparar.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preparar.outputs.sha }}
+          persist-credentials: false
+      - run: python .github/scripts/poner-version.py "$env:VERSION"
+      - run: rustup toolchain install
+      - name: GLEW para MilkDrop
+        run: vcpkg install glew:x64-windows-static
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: x64
+      - if: matrix.tarea == 'probar'
+        run: cargo test --locked --all-targets --no-fail-fast
+      - if: matrix.tarea == 'compilar'
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - name: Empaquetar
+        if: matrix.tarea == 'compilar'
+        shell: pwsh
+        run: |
+          $binary = "target\x86_64-pc-windows-msvc\release\spotifast.exe"
+          $imports = & dumpbin /dependents $binary | Out-String
+          if ($imports -match 'MSVCP[0-9_]*\.dll|VCRUNTIME[0-9_]*\.dll') { throw "Necesita bibliotecas que pueden faltar:`n$imports" }
+          $version = (& $binary --version | Out-String).Trim()
+          if ($version -ne "spotifast $env:VERSION") { throw "El programa dice $version" }
+          $name = "spotifast-v$env:VERSION-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory "dist\$name" | Out-Null
+          Copy-Item $binary, README.md, LICENSE, packaging\spotifast-portable.txt "dist\$name"
+          Set-Location dist
+          7z a "$name.zip" $name
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - if: matrix.tarea == 'compilar'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows
+          path: dist/*.zip
+          if-no-files-found: error
+
+  publicar:
+    needs: [preparar, windows]
+    runs-on: ubuntu-latest
+    # Solo esta rama puede leer la clave de firma.
+    environment: firma
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.preparar.outputs.version }}
+      ORIGINAL: ${{ needs.preparar.outputs.original }}
+      SHA: ${{ needs.preparar.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preparar.outputs.sha }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows
+          path: dist
+      - name: Firmar
+        env:
+          CLAVE: ${{ secrets.CLAVE_FIRMA_ACTUALIZACIONES }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -- *.zip > checksums.txt
+          (umask 077; printf '%s\n' "$CLAVE" > "$RUNNER_TEMP/clave.pem")
+          trap 'rm -f "$RUNNER_TEMP/clave.pem"' EXIT
+          openssl pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/clave.pem" -in checksums.txt -out checksums.txt.sig
+          # Con la misma clave pública que lleva la app: si no coincide, no se publica.
+          { printf '302a300506032b6570032100'; tr -d '[:space:]' < ../assets/update-public-key.hex; } | xxd -r -p > "$RUNNER_TEMP/publica.der"
+          openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey "$RUNNER_TEMP/publica.der" -in checksums.txt -sigfile checksums.txt.sig
+      - name: Publicar
+        run: |
+          set -euo pipefail
+          # Falla si la rama cambió mientras tanto; el próximo intento la incluye.
+          git push origin "$SHA:refs/heads/mis-mejoras"
+          gh release create "v$VERSION" dist/*.zip dist/checksums.txt dist/checksums.txt.sig \
+            --repo "$GITHUB_REPOSITORY" --target "$SHA" --latest --title "Spotifast (mis mejoras) $VERSION" \
+            --notes "Spotifast [$ORIGINAL](https://github.com/crmne/spotifast/releases/tag/$ORIGINAL) con Enriquecer automático y ventanas que recuerdan su pantalla. Fork no oficial, para Windows de 64 bits."
+          git push origin --delete candidata

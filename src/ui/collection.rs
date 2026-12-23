@@ -432,6 +432,28 @@ pub fn actions_row(
             {
                 app.actions.push(Action::SetShuffle(!shuffle));
             }
+            let enriching = app.enriching();
+            if uri.starts_with("spotify:playlist:")
+                && theme::icon_button(
+                    ui,
+                    Icon::Sparkles,
+                    26.0,
+                    if enriching {
+                        palette.accent
+                    } else {
+                        palette.secondary
+                    },
+                    if enriching {
+                        palette.accent_hover
+                    } else {
+                        palette.text
+                    },
+                    crate::app::enrich::tooltip(locale, enriching),
+                )
+                .clicked()
+            {
+                app.actions.push(Action::ToggleEnrich);
+            }
         }
         if let Some((uri, saved)) = &actions.saved {
             // A saved button stays green under the pointer, like shuffle.

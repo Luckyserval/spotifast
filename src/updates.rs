@@ -32,6 +32,9 @@ use std::sync::Mutex;
 /// The version this build is.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The name this fork shows, to tell it from the original.
+pub const NAME: &str = "Spotifast (mis mejoras)";
+
 /// Where the release files are.
 const DOWNLOADS: &str = "https://github.com/crmne/spotifast/releases/download";
 
@@ -52,7 +55,8 @@ pub const CONFIG: UpdateConfig = UpdateConfig {
     // next one.
     appimage: true,
     ..UpdateConfig::new(
-        "crmne/spotifast",
+        // The fork's own releases: upstream's would replace its features.
+        "Luckyserval/spotifast",
         "Spotifast",
         "spotifast",
         env!("CARGO_PKG_VERSION"),

@@ -668,6 +668,8 @@ pub(crate) fn run() -> eframe::Result<()> {
         let options = native_options(false, mini, None, geometry);
         let options = profile_options(options, window_file.clone());
         #[cfg(windows)]
+        let options = own_window_restore(options, lease.peek(|app| app.dirs.cache.clone()));
+        #[cfg(windows)]
         let thumbbar_enabled = desktop_surfaces && options.viewport.taskbar != Some(false);
         #[cfg(target_os = "linux")]
         let hide_from_taskbar = options.viewport.taskbar == Some(false);
@@ -907,7 +909,7 @@ fn native_options(
         app_icon()
     };
     let viewport = egui::ViewportBuilder::default()
-        .with_title("Spotifast")
+        .with_title(crate::updates::NAME)
         .with_app_id(app_id)
         .with_taskbar(true)
         .with_icon(icon);
@@ -980,6 +982,23 @@ fn profile_options(
 ) -> eframe::NativeOptions {
     if options.persist_window {
         options.persistence_path = window_file;
+    }
+    options
+}
+
+/// Leaves restoring the main window to the geometry the app keeps. eframe
+/// saves its own copy, which wins over the app's, and on Windows it can hold
+/// the parking place of a minimized window (-32000, -32000): the window then
+/// came back on the primary monitor, whichever one it was on. A path nothing
+/// is saved to keeps eframe from restoring such a copy.
+#[cfg(windows)]
+fn own_window_restore(
+    mut options: eframe::NativeOptions,
+    cache: std::path::PathBuf,
+) -> eframe::NativeOptions {
+    if options.persist_window {
+        options.persist_window = false;
+        options.persistence_path = Some(cache.join("main-window.ron"));
     }
     options
 }
@@ -1151,6 +1170,25 @@ mod native_window_tests {
             assert_eq!(options.viewport.position, Some(egui::pos2(300.0, 200.0)));
             assert!(options.persistence_path.is_some());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn eframe_never_restores_the_main_window_over_the_apps_geometry() {
+        let geometry = Geometry {
+            position: Some([2624.0, 80.0]),
+            maximized: true,
+            ..Geometry::default()
+        };
+        let options =
+            own_window_restore(native_options(false, None, None, geometry), "cache".into());
+        assert!(!options.persist_window);
+        assert_eq!(
+            options.persistence_path,
+            Some(std::path::Path::new("cache").join("main-window.ron"))
+        );
+        assert_eq!(options.viewport.position, Some(egui::pos2(2624.0, 80.0)));
+        assert_eq!(options.viewport.maximized, Some(true));
     }
 
     #[test]

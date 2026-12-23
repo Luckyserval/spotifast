@@ -2247,6 +2247,11 @@ pub(crate) fn title_cell(
         line.set_max_width(width);
         match row.item {
             PlayableItem::Track(track) => {
+                // A song Enrich added stands out in the queue.
+                if matches!(row.context, RowContext::Queue) && app.is_recommendation(&track.uri) {
+                    let rect = line.square(15.0);
+                    theme::paint_icon(line.ui(), Icon::Sparkles, rect, 13.0, palette.accent);
+                }
                 if track.explicit {
                     explicit_badge(&mut line, &palette);
                 }

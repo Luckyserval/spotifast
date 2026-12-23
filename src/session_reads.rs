@@ -1001,6 +1001,22 @@ pub async fn station(session: &Session, station: &str) -> anyhow::Result<Vec<Tra
     Ok(resolved_station(&uris, &found))
 }
 
+/// A playlist's songs, each once and in order, and the songs of its radio.
+pub async fn enriched(
+    session: &Session,
+    playlist_uri: &str,
+) -> anyhow::Result<(Vec<String>, Vec<Track>)> {
+    let id = crate::util::uri_id(playlist_uri)
+        .ok_or_else(|| anyhow::anyhow!("{playlist_uri} is no playlist"))?;
+    let radio = crate::util::station_uri(playlist_uri)
+        .ok_or_else(|| anyhow::anyhow!("{playlist_uri} has no radio"))?;
+    let ((_, mut uris), tracks) =
+        tokio::try_join!(playlist_uris(session, id), station(session, &radio))?;
+    let mut seen = BTreeSet::new();
+    uris.retain(|uri| uri.starts_with("spotify:track:") && seen.insert(uri.clone()));
+    Ok((uris, tracks))
+}
+
 /// The station's songs, with its song seed first, or an error when Spotify
 /// resolved no songs at all.
 fn station_uris(

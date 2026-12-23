@@ -969,6 +969,18 @@ pub enum Command {
         seed: String,
         generation: u64,
     },
+    /// Read a playlist's songs and its radio, to play them mixed.
+    Enrich {
+        playlist_uri: String,
+        serial: u64,
+    },
+    /// Internal: an `Enrich` finished for the session it started in.
+    EnrichResolved {
+        session_generation: u64,
+        playlist_uri: String,
+        serial: u64,
+        result: Result<(Vec<String>, Vec<crate::api::models::Track>), String>,
+    },
     SetPrereleaseSaved {
         uri: String,
         saved: bool,
@@ -1180,6 +1192,12 @@ pub enum Event {
     /// The header the streaming session read for a library playlist the
     /// Web API listed blank.
     PlaylistHeader(Box<crate::api::models::Playlist>),
+    /// A playlist's songs and its radio's, for the play asked as `serial`.
+    Enriched {
+        playlist_uri: String,
+        serial: u64,
+        result: Result<(Vec<String>, Vec<crate::api::models::Track>), String>,
+    },
     /// The songs of the radio seeded by `seed`, for the request `generation`.
     Radio {
         seed: String,
@@ -1987,6 +2005,8 @@ struct Worker {
     playlist_header_lookup: PlaylistHeaderLookup,
     /// Radios asked for before the streaming session was ready, by seed.
     radio_waiting: BTreeMap<String, u64>,
+    /// The last playlist to enrich, asked for before the session was ready.
+    enrich_waiting: Option<(String, u64)>,
     prerelease_waiting: Option<(String, u64)>,
     /// True while a playback grant or engine connection is in flight, so a
     /// second attempt does not pile up.
@@ -2112,6 +2132,7 @@ impl Worker {
             audiobook_lookup: BTreeSet::new(),
             playlist_header_lookup: PlaylistHeaderLookup::default(),
             radio_waiting: BTreeMap::new(),
+            enrich_waiting: None,
             prerelease_waiting: None,
             engine_busy: false,
             audio_cache_clearing: false,
@@ -3033,6 +3054,27 @@ impl Worker {
                         });
                     }
                 }
+                Command::Enrich {
+                    playlist_uri,
+                    serial,
+                } => {
+                    self.enrich_waiting = Some((playlist_uri, serial));
+                    self.start_enrich();
+                }
+                Command::EnrichResolved {
+                    session_generation,
+                    playlist_uri,
+                    serial,
+                    result,
+                } => {
+                    if self.signed_in && session_generation == *self.session.borrow() {
+                        self.emit(Event::Enriched {
+                            playlist_uri,
+                            serial,
+                            result,
+                        });
+                    }
+                }
                 Command::Radio { seed, generation } => {
                     self.radio_waiting.insert(seed, generation);
                     self.start_radio();
@@ -3642,6 +3684,7 @@ impl Worker {
         self.audiobook_lookup.clear();
         self.playlist_header_lookup.clear_engine_work();
         self.radio_waiting.clear();
+        self.enrich_waiting = None;
         self.prerelease_waiting = None;
         self.carry_volume();
         if let Some(engine) = self.engine.take() {
@@ -4297,6 +4340,7 @@ impl Worker {
                 self.start_audiobook_lookup();
                 self.start_playlist_header_lookup();
                 self.start_radio();
+                self.start_enrich();
                 self.start_prerelease();
             }
             None => {
@@ -4770,6 +4814,32 @@ impl Worker {
                 });
             });
         }
+    }
+
+    /// Reads the playlist waiting to be enriched once the streaming session
+    /// is ready.
+    fn start_enrich(&mut self) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let Some((playlist_uri, serial)) = self.enrich_waiting.take() else {
+            return;
+        };
+        let session_generation = *self.session.borrow();
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            let read = session_reads::enriched(engine.session(), &playlist_uri);
+            let result = match tokio::time::timeout(RADIO_TIMEOUT, read).await {
+                Ok(result) => result.map_err(|error| format!("{error:#}")),
+                Err(_) => Err("Spotify took too long to answer".into()),
+            };
+            let _ = commands.send(Command::EnrichResolved {
+                session_generation,
+                playlist_uri,
+                serial,
+                result,
+            });
+        });
     }
 
     fn remove_playlist_rows(&self, playlist_id: String, rows: Vec<session_reads::RemovedRow>) {

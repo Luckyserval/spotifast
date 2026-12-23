@@ -13,6 +13,43 @@ pub fn on_top_unavailable(locale: crate::i18n::Locale) -> std::borrow::Cow<'stat
     )
 }
 
+/// Moves the remembered position of a maximized window onto the display it
+/// fills. The position stays that of the normal window behind it, which a
+/// maximized window sent to another display (Win+Shift+Arrow) leaves on the
+/// old one, where the next window would then open.
+pub fn follow_maximized(geometry: &mut fastframe_shell::window::Geometry, ctx: &egui::Context) {
+    let zoom = ctx.zoom_factor();
+    let filled = ctx.input(|input| {
+        let viewport = input.viewport();
+        (viewport.maximized == Some(true)
+            && viewport.minimized != Some(true)
+            && viewport.fullscreen != Some(true))
+        .then_some(viewport.outer_rect)
+        .flatten()
+    });
+    if let Some(filled) = filled {
+        geometry.position = position_on(filled * zoom, geometry.size, geometry.position);
+    }
+}
+
+/// `position`, or a place inside `filled` when most of a window of `size`
+/// there would lie outside it.
+fn position_on(
+    filled: egui::Rect,
+    size: Option<[f32; 2]>,
+    position: Option<[f32; 2]>,
+) -> Option<[f32; 2]> {
+    let size = egui::Vec2::from(size.unwrap_or(MAIN_MIN_SIZE));
+    let on_it = position.is_some_and(|position| {
+        filled.contains(egui::Rect::from_min_size(position.into(), size).center())
+    });
+    if on_it {
+        position
+    } else {
+        Some((filled.min + egui::vec2(64.0, 64.0)).into())
+    }
+}
+
 /// The download guide, which documents the OpenGL 2.0 requirement and is
 /// the help page the no-window dialog offers.
 pub const DOWNLOAD_PAGE: &str = "https://spotifast.rocks/download/";
@@ -224,6 +261,18 @@ pub fn set_fixed_size(on: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_maximized_window_is_remembered_on_the_display_it_fills() {
+        // The second of two 1920 by 1080 displays, with Windows' overhang.
+        let second = egui::Rect::from_min_max(egui::pos2(1912.0, -8.0), egui::pos2(3848.0, 1048.0));
+        let size = Some([760.0, 520.0]);
+        let there = Some([2624.0, -37.0]);
+        assert_eq!(position_on(second, size, there), there);
+        for elsewhere in [None, Some([100.0, 100.0])] {
+            assert_eq!(position_on(second, size, elsewhere), Some([1976.0, 56.0]));
+        }
+    }
 
     #[test]
     fn no_window_points_arm_at_the_store_pack_and_others_at_the_guide() {
