@@ -909,7 +909,7 @@ fn native_options(
         app_icon()
     };
     let viewport = egui::ViewportBuilder::default()
-        .with_title(crate::updates::NAME)
+        .with_title(spotifast::updates::NAME)
         .with_app_id(app_id)
         .with_taskbar(true)
         .with_icon(icon);
